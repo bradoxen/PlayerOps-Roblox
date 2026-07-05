@@ -1,0 +1,19 @@
+{
+  "Data": {
+    "coins": 0,
+    "level": 4,
+    "inventory": [],
+    "joinCount": 9,
+    "lastWipe": "2026-07-03T00:00:00Z"
+  },
+  "MetaData": {
+    "ProfileCreateTime": 1751200000,
+    "SessionLoadCount": 9,
+    "ActiveSession": [123456, "job-af8f", "sess-01"],
+    "ForceLoadSession": null,
+    "LastUpdate": 1751500000
+  },
+  "GlobalUpdates": [0, []],
+  "RobloxMetaData": {},
+  "UserIds": [261000]
+}

@@ -1,0 +1,21 @@
+[
+  { "path": "Data.coins", "kind": "changed", "before": 5000, "after": 0 },
+  { "path": "Data.inventory[0]", "kind": "removed", "before": "sword" },
+  { "path": "Data.inventory[1]", "kind": "removed", "before": "shield" },
+  { "path": "Data.inventory[2]", "kind": "removed", "before": "cape" },
+  { "path": "Data.joinCount", "kind": "changed", "before": 8, "after": 9 },
+  { "path": "Data.lastWipe", "kind": "added", "after": "2026-07-03T00:00:00Z" },
+  { "path": "MetaData.SessionLoadCount", "kind": "changed", "before": 8, "after": 9 },
+  {
+    "path": "MetaData.ActiveSession",
+    "kind": "changed",
+    "before": null,
+    "after": [123456, "job-af8f", "sess-01"]
+  },
+  {
+    "path": "MetaData.LastUpdate",
+    "kind": "changed",
+    "before": 1751400000,
+    "after": 1751500000
+  }
+]

@@ -1,0 +1,18 @@
+{
+  "Data": {
+    "coins": 5000,
+    "level": 4,
+    "inventory": ["sword", "shield", "cape"],
+    "joinCount": 8
+  },
+  "MetaData": {
+    "ProfileCreateTime": 1751200000,
+    "SessionLoadCount": 8,
+    "ActiveSession": null,
+    "ForceLoadSession": null,
+    "LastUpdate": 1751400000
+  },
+  "GlobalUpdates": [0, []],
+  "RobloxMetaData": {},
+  "UserIds": [261000]
+}

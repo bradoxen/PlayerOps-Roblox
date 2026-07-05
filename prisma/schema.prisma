@@ -1,0 +1,172 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  OWNER
+  SUPPORT
+}
+
+enum LibraryType {
+  PROFILESTORE
+  PROFILESERVICE
+  PLAIN
+}
+
+enum RestoreStatus {
+  PENDING
+  VERIFIED
+  FAILED
+  UNDONE
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  role         Role
+  /// SUPPORT users belong to the workspace of the OWNER who invited them.
+  /// Null for OWNER users.
+  workspaceOwnerId String?
+  createdAt    DateTime @default(now())
+
+  workspaceOwner    User?              @relation("WorkspaceMembers", fields: [workspaceOwnerId], references: [id])
+  workspaceMembers  User[]             @relation("WorkspaceMembers")
+  sessions          Session[]
+  invitesCreated    Invite[]           @relation("InviteCreatedBy")
+  invitesUsed       Invite[]           @relation("InviteUsedBy")
+  ownedGames        Game[]
+  backups           Backup[]
+  auditLogs         AuditLog[]
+  restoreOperations RestoreOperation[]
+}
+
+model Session {
+  id                  String   @id @default(cuid())
+  /// SHA-256 hash of the session token; the raw token only exists in the
+  /// signed httpOnly cookie.
+  tokenHash           String   @unique
+  userId              String
+  expiresAt           DateTime
+  /// Last time the user entered their password (login or re-auth).
+  /// Sensitive actions require this to be within the re-auth window.
+  lastAuthenticatedAt DateTime
+  createdAt           DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+}
+
+model Invite {
+  id          String    @id @default(cuid())
+  token       String    @unique
+  createdById String
+  expiresAt   DateTime
+  usedAt      DateTime?
+  usedById    String?
+  createdAt   DateTime  @default(now())
+
+  createdBy User  @relation("InviteCreatedBy", fields: [createdById], references: [id])
+  usedBy    User? @relation("InviteUsedBy", fields: [usedById], references: [id])
+
+  @@index([createdById])
+}
+
+model Game {
+  id              String   @id @default(cuid())
+  name            String
+  universeId      BigInt   @unique
+  /// Open Cloud API key encrypted with libsodium via lib/security/crypto.
+  /// Never store or log the plaintext key.
+  encryptedApiKey String
+  /// Last 4 characters of the key, the only part ever shown in the UI.
+  keyLastFour     String   @default("")
+  ownerId         String
+  createdAt       DateTime @default(now())
+
+  owner             User               @relation(fields: [ownerId], references: [id])
+  config            GameConfig?
+  backups           Backup[]
+  auditLogs         AuditLog[]
+  restoreOperations RestoreOperation[]
+}
+
+model GameConfig {
+  id            String      @id @default(cuid())
+  gameId        String      @unique
+  dataStoreName String
+  scope         String      @default("global")
+  /// Key template with {userId} placeholder, e.g. "{userId}" or "Player_{userId}".
+  keyTemplate   String      @default("{userId}")
+  libraryType   LibraryType @default(PROFILESTORE)
+
+  game Game @relation(fields: [gameId], references: [id])
+}
+
+model Backup {
+  id                  String   @id @default(cuid())
+  gameId              String
+  robloxUserId        BigInt
+  dataStoreName       String
+  key                 String
+  /// Full stored value as fetched from Roblox (entire ProfileStore envelope
+  /// when applicable), not just inner player data.
+  valueJson           Json
+  /// Roblox entry version ID that was current when this backup was taken.
+  preRestoreVersionId String?
+  createdById         String
+  createdAt           DateTime @default(now())
+
+  game              Game               @relation(fields: [gameId], references: [id])
+  createdBy         User               @relation(fields: [createdById], references: [id])
+  restoreOperations RestoreOperation[]
+
+  @@index([gameId, robloxUserId])
+}
+
+/// Append-only. No update or delete code paths may exist anywhere for this model.
+model AuditLog {
+  id           String   @id @default(cuid())
+  actorId      String
+  /// Nullable: staff-management actions are not tied to a game.
+  gameId       String?
+  action       String
+  targetUserId BigInt?
+  detailsJson  Json?
+  createdAt    DateTime @default(now())
+
+  actor User  @relation(fields: [actorId], references: [id])
+  game  Game? @relation(fields: [gameId], references: [id])
+
+  @@index([gameId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model RestoreOperation {
+  id             String        @id @default(cuid())
+  gameId         String
+  robloxUserId   BigInt
+  /// Roblox entry version ID the data is being restored FROM.
+  fromVersionId  String
+  backupId       String
+  idempotencyKey String        @unique
+  status         RestoreStatus @default(PENDING)
+  actorId        String
+  /// Step outcomes: source type/id, toVersionId, warning, failure step and
+  /// reason, undo linkage. Never contains key material.
+  detailsJson    Json?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  game   Game   @relation(fields: [gameId], references: [id])
+  backup Backup @relation(fields: [backupId], references: [id])
+  actor  User   @relation(fields: [actorId], references: [id])
+
+  @@index([gameId, robloxUserId])
+}

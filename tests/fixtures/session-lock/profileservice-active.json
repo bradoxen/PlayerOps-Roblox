@@ -1,0 +1,11 @@
+{
+  "Data": { "coins": 100 },
+  "MetaData": {
+    "ProfileCreateTime": 1700000000,
+    "SessionLoadCount": 12,
+    "ActiveSession": [123456789, "b71f9a2c-3e4d-4a5b-8c6d-7e8f9a0b1c2d"],
+    "MetaTags": {},
+    "LastUpdate": 1783165500
+  },
+  "GlobalUpdates": [2, []]
+}
