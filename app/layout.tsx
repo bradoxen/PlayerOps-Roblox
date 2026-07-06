@@ -1,10 +1,10 @@
 import type { ReactNode } from "react";
-import { Bricolage_Grotesque, JetBrains_Mono } from "next/font/google";
+import { Montserrat, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
-const bricolage = Bricolage_Grotesque({
+const montserrat = Montserrat({
   subsets: ["latin"],
-  variable: "--bricolage",
+  variable: "--montserrat",
   display: "swap",
 });
 
@@ -21,7 +21,7 @@ export const metadata = {
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className={`${bricolage.variable} ${jetbrains.variable}`}>
+    <html lang="en" className={`${montserrat.variable} ${jetbrains.variable}`}>
       <body>{children}</body>
     </html>
   );

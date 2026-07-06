@@ -174,3 +174,41 @@ No write methods (set/update/delete) — deliberately not implemented in this ph
 - final restore left the test account healthy (good-citizen cleanup)
 - VERIFY.md items closed by this drill: 3 (@revision), 5b (PATCH write), 8 (users API), 8b (revision ordering newest-first), 15 (version-per-UTC-hour), 17 (version-read permission). Only item 1 (prefix filter grammar for key search) remains unexercised
 - Every code path in the restore pipeline now proven against the real API. MVP is functionally complete end-to-end.
+
+## Deployment prep (2026-07-05)
+
+- Project pushed to its own GitHub repo: github.com/awabsaad226-hub/PlayerOps (initial commit f2a7953, branch main). Previously the project had no repo of its own — it sat untracked inside a home-directory git repo
+- Deployment shape chosen: **app runs locally on the PC for now**, **database on Supabase** (cloud), later lift-and-shift the app to Vercel/Hostinger pointing at the same Supabase DB
+- Supabase wired up: `.env` DATABASE_URL switched from portable local Postgres to the Supabase **Session pooler** (port 5432, `aws-1-ap-southeast-2.pooler.supabase.com`); password URL-encoded (@ → %40). `prisma migrate deploy` applied the init migration to Supabase cleanly; owner account re-registered and verified against the cloud DB. Local portable Postgres no longer in use (still installed if needed)
+- NOTE for the later Vercel move: serverless functions open many short-lived connections, so on Vercel use the **Transaction pooler (port 6543)** for DATABASE_URL plus a **DIRECT_URL** (session pooler 5432) for migrations in schema.prisma. Also, Vercel has no fixed outbound IP — the Roblox key IP-allowlist won't apply there (rely on the key's universe-scope + least-privilege + expiry). Both are non-issues while running locally
+- Roblox key IP-allowlist (deploy step 4): already satisfied — app runs on this PC, whose public IP (154.192.128.255) is already on the key allowlist. Home IPs drift; symptom of a change is ROBLOX_KEY_FORBIDDEN on every call
+- Outstanding for the user: re-connect the game through the wizard (fresh Supabase DB has no games; the encrypted key lived in the old local Postgres)
+
+## UX overhaul + per-field restore (2026-07-05)
+
+- Roblox-flavored theme (earlier this session): Studio dark palette + electric-blue accent, brand red on destructive actions, Montserrat brand font, tilted-square logo mark, depth/gradients/glows. Then de-teched: moved chrome (labels, inputs, badges, dates) from monospace to sans; mono kept only for keys/version-ids/raw JSON
+- Friendly player-data display: `components/PlayerData.tsx` renders Data as human stat rows (Coins: 1,700; Inventory as chips; Join Count, Level…) instead of a raw JSON tree; humanizes keys; numbers/arrays/objects/booleans each rendered readably; raw JSON kept behind an "Advanced · library envelope" details toggle
+- Removed the ugly version-id hashes from the UI — version history now shows only friendly timestamps ("Sun 5 Jul, 12:06 UTC · 10 hours ago"); the id is still used internally for restore
+- **Per-field restore** (new capability, all safety guards intact): view a version → "Compare & restore" shows each field side-by-side (this version vs current) with a per-field Restore button on changed fields, plus "Restore entire version". Backend: `RestoreSourceInput.fields?`, `buildRestorePayload` merges only chosen keys into current Data (absent-in-source key ⇒ removed), confirm token binds the exact fields (`f`), diff filtered to those fields, audit records fields. Undo still restores the whole pre-restore backup
+- Spacious layout (content-col max 780px) and production mode (pages ~15ms vs multi-second dev compiles)
+- Tests: 166 total (4 new per-field: partial splice keeps other fields, absent-field removal, per-field execute writes only the field, token bound to full-restore rejected for a field execute). typecheck + build clean
+
+## Restore race-hardening + per-item restore + history detail (2026-07-05)
+
+- Race hardening: added a FINAL RE-CHECK step in executeRestore immediately before the write — re-reads the entry, aborts (FAILED, no write) if a live session lock appeared OR the version changed since CHECK (i.e. the player came online during the restore). Open Cloud has no atomic CAS, so this shrinks the window to one round trip; post-write VERIFY still catches a session appearing in the final instant. prepare() already blocks when the player is online at click time. 2 new tests (version-changed guard, lock-appeared guard); updated 5 write-reaching tests for the extra getEntry
+- Per-item restore from the current save: each field row now has a "⟲ Restore" button → opens a version picker ("restore Coins from which save?") → confirm shows the exact old→new value. Backend per-field restore (fields[]) drives it; only the chosen field changes
+- UI reloads the entry after a blocked/failed restore so the session-lock banner reflects reality
+- Clickable restore history: each past restore expands to show, via a new GET .../restores/[operationId] endpoint + getRestoreDetail service (audited restore.detail_viewed), the player's data AS IT WAS right before that restore (from the stored Backup row), plus what was restored (fields/whole). Verified live against Supabase
+- Tests: 168 total; typecheck + build clean
+
+## UX/copy/display hardening pass (2026-07-05) — presentational only, no logic/tests touched
+
+- Fixed a real typo bug: connect wizard libraryType default was "PROFILEST ORE" (stray space) → "PROFILESTORE"; the Save Library select default now matches a valid LibraryType (previously an unchanged submit sent an invalid value the config service rejected)
+- `lib/ui/errorMessages.ts` — pure friendlyError(body) maps known API codes (ROBLOX_KEY_INVALID/FORBIDDEN, ENTRY_NOT_FOUND, SESSION_ACTIVE/UNKNOWN, GAME_NOT_CONFIGURED, REAUTH_REQUIRED) to what-happened/why/next-step sentences; falls back to body.error then generic. Routed everywhere that did setError(body?.error ?? …): connect, players, player page (entry/versions/version/prepare/execute/reauth). Connect wizard keeps the raw code under an "Advanced details" toggle
+- `lib/ui/time.ts` — extracted formatWhen (pure); player page and audit page both import it
+- Connect wizard: Universe-ID helper text (not Place ID), API-key instructions as a numbered checklist with the 5 exact scope strings as copyable code chips + "Do NOT grant create or delete", and step-3 success now renders the fetched value via PlayerDataView with raw JSON + version id moved into a collapsed "Advanced details"
+- Player header: game NAME added (from existing /api/workspace/games), library badge shown only for OWNER (role from existing /api/auth/me)
+- Full-version restore confirm: compact "What will change" list (Coins: 0 → 1,000, Inventory: (empty) → 3 items) computed client-side from the same dataOf() the compare view uses; falls back to the generic sentence when unavailable; does not change what's sent
+- Dashboard first-run: OWNER with zero games sees a single "Connect your first game" card; SUPPORT with no configured game sees "ask your owner"; normal tiles once a game exists
+- Audit rows: friendly formatWhen timestamp, a human sentence per action ("Restored player 123", "Viewed player 123's save", "Connected MyGame"), raw key=value moved under a per-row "Technical details" collapsible; action badge + actor kept
+- No changes to lib/services, lib/roblox, route handler logic, prisma schema, or any test file. `npm run verify` green (typecheck + 168 tests + build)

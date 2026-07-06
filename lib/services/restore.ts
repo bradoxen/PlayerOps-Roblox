@@ -43,7 +43,47 @@ type Requester = AuthContext["user"];
 export type RestoreSourceInput = {
   versionId?: string;
   undoOperationId?: string;
+  /**
+   * Per-field restore: when set, only these top-level Data keys are taken
+   * from the source; every other field keeps its current value. Empty/absent
+   * means a full restore of the whole Data field.
+   */
+  fields?: string[];
 };
+
+function normalizeFields(fields: string[] | undefined): string[] | undefined {
+  if (fields === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(fields) || fields.some((f) => typeof f !== "string")) {
+    throw new HttpError(400, "fields must be an array of strings");
+  }
+  const cleaned = [...new Set(fields.map((f) => f.trim()).filter(Boolean))];
+  if (cleaned.length === 0) {
+    return undefined;
+  }
+  if (cleaned.length > 100 || cleaned.some((f) => f.length > 200)) {
+    throw new HttpError(400, "Too many or too long field names");
+  }
+  return cleaned;
+}
+
+/** Restore selected keys into a base object; a key absent in source is removed. */
+function applyFields(
+  base: Record<string, unknown>,
+  source: Record<string, unknown>,
+  fields: string[]
+): Record<string, unknown> {
+  const out = { ...base };
+  for (const field of fields) {
+    if (field in source) {
+      out[field] = source[field];
+    } else {
+      delete out[field];
+    }
+  }
+  return out;
+}
 
 type ResolvedSource = {
   type: "version" | "backup";
@@ -63,6 +103,8 @@ export type RestorePrepareView = {
   sessionLock: SessionLockResult;
   currentVersionId: string | null;
   diff: VersionDiffView;
+  /** Null for a full restore; otherwise the specific fields being restored. */
+  fields: string[] | null;
   reauthActive: boolean;
 };
 
@@ -93,10 +135,30 @@ export const SESSION_BECAME_ACTIVE_WARNING =
 export function buildRestorePayload(
   currentValue: unknown,
   sourceValue: unknown,
-  libraryType: LibraryType
+  libraryType: LibraryType,
+  fields?: string[]
 ): Record<string, unknown> | unknown {
   if (libraryType === "PLAIN") {
-    return sourceValue;
+    if (!fields || fields.length === 0) {
+      return sourceValue;
+    }
+    const current = currentValue as Record<string, unknown> | null;
+    const source = sourceValue as Record<string, unknown> | null;
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      Array.isArray(current) ||
+      typeof source !== "object" ||
+      source === null ||
+      Array.isArray(source)
+    ) {
+      throw new HttpError(
+        422,
+        "Per-field restore needs object-shaped data on both sides.",
+        "PARTIAL_IMPOSSIBLE"
+      );
+    }
+    return applyFields(current, source, fields);
   }
   const current = currentValue as Record<string, unknown> | null;
   const source = sourceValue as Record<string, unknown> | null;
@@ -119,7 +181,33 @@ export function buildRestorePayload(
       "SPLICE_IMPOSSIBLE"
     );
   }
-  return { ...(current as Record<string, unknown>), Data: source!.Data };
+  const currentData = current!.Data as Record<string, unknown>;
+  const sourceData = source!.Data as Record<string, unknown>;
+  const newData =
+    fields && fields.length > 0
+      ? applyFields(currentData, sourceData, fields)
+      : sourceData;
+  return { ...(current as Record<string, unknown>), Data: newData };
+}
+
+/** Keeps only the diff rows touching the selected top-level Data fields. */
+function filterDiffToFields(
+  diff: VersionDiffView,
+  fields: string[]
+): VersionDiffView {
+  if (diff.dataField === null) {
+    return diff;
+  }
+  const prefixes = fields.map((f) => `${diff.dataField}.${f}`);
+  const dataDiff = diff.dataDiff.filter((entry) =>
+    prefixes.some(
+      (p) =>
+        entry.path === p ||
+        entry.path.startsWith(`${p}.`) ||
+        entry.path.startsWith(`${p}[`)
+    )
+  );
+  return { ...diff, dataDiff, envelopeDiff: [] };
 }
 
 function lockGate(lock: SessionLockResult): void {
@@ -234,20 +322,27 @@ async function bestEffortUserInfo(
   }
 }
 
+function fieldsToken(fields: string[] | undefined): string | null {
+  return fields && fields.length > 0 ? [...fields].sort().join(",") : null;
+}
+
 function tokenPayload(
   gameId: string,
   userId: string,
   source: { type: string; id: string },
-  currentVersionId: string | null
+  currentVersionId: string | null,
+  fields: string[] | undefined
 ): Record<string, unknown> {
   // cv binds the confirmation to the exact data state the diff displayed
-  // (SECURITY-REVIEW F2): if the entry changes before execute, CONFIRM fails.
+  // (SECURITY-REVIEW F2); f binds the exact fields being restored so a
+  // per-field confirmation cannot be replayed as a full restore.
   return {
     g: gameId,
     u: userId,
     st: source.type,
     sid: source.id,
     cv: currentVersionId,
+    f: fieldsToken(fields),
   };
 }
 
@@ -289,9 +384,10 @@ export async function prepareRestore(
   lockGate(lock);
   const source = await resolveSource(client, game, config, userId, entryKey, input);
   const target = await bestEffortUserInfo(client, userId);
+  const fields = normalizeFields(input.fields);
 
   const { token, expiresAt } = createConfirmationToken(
-    tokenPayload(game.id, userId, source, current.versionId),
+    tokenPayload(game.id, userId, source, current.versionId, fields),
     CONFIRM_TOKEN_TTL_MS
   );
 
@@ -305,8 +401,15 @@ export async function prepareRestore(
       sourceId: source.id,
       currentVersionId: current.versionId,
       lockStatus: lock.status,
+      ...(fields ? { fields } : {}),
     },
   });
+
+  const fullDiff = buildVersionDiff(
+    source.value,
+    current.value,
+    config.libraryType
+  );
 
   return {
     confirmToken: token,
@@ -320,7 +423,8 @@ export async function prepareRestore(
     entryKey,
     sessionLock: lock,
     currentVersionId: current.versionId,
-    diff: buildVersionDiff(source.value, current.value, config.libraryType),
+    diff: fields ? filterDiffToFields(fullDiff, fields) : fullDiff,
+    fields: fields ?? null,
     reauthActive: hasRecentAuth(auth.session.lastAuthenticatedAt),
   };
 }
@@ -369,6 +473,7 @@ export async function executeRestore(
   const entryKey = buildEntryKey(config.keyTemplate, userId);
   const client = createClientForGame(game);
   const targetUserId = BigInt(userId);
+  const fields = normalizeFields(input.fields);
 
   const audit = (
     action:
@@ -512,13 +617,15 @@ export async function executeRestore(
     st: string;
     sid: string;
     cv: string | null;
+    f: string | null;
   }>(input.confirmToken);
   if (
     !payload ||
     payload.g !== game.id ||
     payload.u !== userId ||
     payload.st !== source.type ||
-    payload.sid !== source.id
+    payload.sid !== source.id ||
+    (payload.f ?? null) !== fieldsToken(fields)
   ) {
     return failOperation(
       "CONFIRM",
@@ -541,7 +648,42 @@ export async function executeRestore(
     operationId: operation.id,
     sourceType: source.type,
     sourceId: source.id,
+    ...(fields ? { fields } : {}),
   });
+
+  // ---- FINAL RE-CHECK (immediately before the write) ----
+  // Closes the window between CHECK and WRITE: if the player came back
+  // online (or anything else wrote) in the meantime, the entry gains a live
+  // session lock and/or its version changes — abort instead of overwriting
+  // live data. Open Cloud has no atomic compare-and-swap, so this shrinks
+  // the race to a single round trip; VERIFY still catches a session that
+  // appears in the final instant after the write.
+  let guard: EntryRecord;
+  try {
+    guard = await client.getEntry(config.dataStoreName, entryKey, {
+      scope: config.scope,
+    });
+  } catch {
+    return failOperation(
+      "RECHECK",
+      "Could not re-verify the entry immediately before writing, so the restore was blocked. Nothing was written."
+    );
+  }
+  const guardLock = detectSessionLock(guard.value, config.libraryType);
+  if (guardLock.status !== "INACTIVE") {
+    return failOperation(
+      "RECHECK",
+      guardLock.status === "ACTIVE"
+        ? "The player came online just before the write. Restore was blocked to protect their live save — try again once they leave."
+        : SESSION_UNKNOWN_MESSAGE
+    );
+  }
+  if ((guard.versionId ?? null) !== (current.versionId ?? null)) {
+    return failOperation(
+      "RECHECK",
+      "The player's data changed a moment ago (they may have just come online). Restore was blocked. Try again once they are offline."
+    );
+  }
 
   // ---- WRITE ----
   let writePayload: unknown;
@@ -549,7 +691,8 @@ export async function executeRestore(
     writePayload = buildRestorePayload(
       current.value,
       source.value,
-      config.libraryType
+      config.libraryType,
+      fields
     );
   } catch (error) {
     return failOperation(
@@ -698,4 +841,73 @@ export async function listRestoreOperations(
           : null,
     };
   });
+}
+
+/** Player data as it was BEFORE a restore (from the backup taken at the time). */
+export async function getRestoreDetail(
+  user: Requester,
+  gameId: string,
+  userId: string,
+  operationId: string
+): Promise<{
+  operationId: string;
+  status: string;
+  createdAt: Date;
+  fields: string[] | null;
+  sourceType: string | null;
+  beforeData: unknown;
+  libraryType: LibraryType;
+}> {
+  if (!/^\d+$/.test(userId)) {
+    throw new HttpError(400, "UserId must be numeric");
+  }
+  const game = await getAccessibleGame(user, gameId);
+  const config = requireConfig(game);
+  const operation = await prisma.restoreOperation.findUnique({
+    where: { id: operationId },
+  });
+  if (
+    !operation ||
+    operation.gameId !== game.id ||
+    String(operation.robloxUserId) !== userId
+  ) {
+    throw new HttpError(404, "Restore operation not found");
+  }
+  const backup = await prisma.backup.findUnique({
+    where: { id: operation.backupId },
+  });
+  if (!backup || backup.gameId !== game.id) {
+    throw new HttpError(404, "Backup for that restore was not found");
+  }
+  const value = backup.valueJson;
+  const beforeData =
+    config.libraryType !== "PLAIN" &&
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    "Data" in value
+      ? (value as Record<string, unknown>).Data
+      : value;
+  const details = (operation.detailsJson ?? {}) as Record<string, unknown>;
+
+  await recordAuditEvent({
+    actorId: user.id,
+    gameId: game.id,
+    action: "restore.detail_viewed",
+    targetUserId: BigInt(userId),
+    details: { operationId, backupId: backup.id },
+  });
+
+  return {
+    operationId: operation.id,
+    status: operation.status,
+    createdAt: operation.createdAt,
+    fields: Array.isArray(details.fields)
+      ? (details.fields as string[])
+      : null,
+    sourceType:
+      typeof details.sourceType === "string" ? details.sourceType : null,
+    beforeData,
+    libraryType: config.libraryType,
+  };
 }

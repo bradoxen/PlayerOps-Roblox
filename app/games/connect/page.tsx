@@ -2,8 +2,18 @@
 
 import { useState, type FormEvent } from "react";
 import { AppShell } from "@/components/AppShell";
+import { PlayerDataView } from "@/components/PlayerData";
+import { friendlyError } from "@/lib/ui/errorMessages";
 
 const TEMPLATE_PRESETS = ["{userId}", "Player_{userId}", "User_{userId}"];
+
+const KEY_SCOPES = [
+  "universe-datastores.control:list",
+  "universe-datastores.objects:read",
+  "universe-datastores.objects:update",
+  "universe-datastores.versions:read",
+  "universe-datastores.versions:list",
+];
 
 type ApiErrorBody = { error?: string; code?: string };
 
@@ -42,10 +52,30 @@ function Steps({ current }: { current: number }) {
   );
 }
 
+function ErrorNote({ error }: { error: ApiErrorBody }) {
+  return (
+    <div style={{ marginBottom: 14 }}>
+      <p className="error-text">{friendlyError(error)}</p>
+      {(error.code || error.error) && (
+        <details>
+          <summary className="hint" style={{ cursor: "pointer" }}>
+            Advanced details
+          </summary>
+          <p className="mono" style={{ fontSize: 12, color: "var(--faint)", marginTop: 6 }}>
+            {error.code ? `code: ${error.code}` : ""}
+            {error.code && error.error ? " · " : ""}
+            {error.error ?? ""}
+          </p>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export default function ConnectGamePage() {
   const [step, setStep] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ApiErrorBody | null>(null);
 
   // Step 1 state
   const [name, setName] = useState("");
@@ -61,7 +91,7 @@ export default function ConnectGamePage() {
   const [scope, setScope] = useState("global");
   const [templateChoice, setTemplateChoice] = useState(TEMPLATE_PRESETS[0]);
   const [customTemplate, setCustomTemplate] = useState("");
-  const [libraryType, setLibraryType] = useState("PROFILEST ORE");
+  const [libraryType, setLibraryType] = useState("PROFILESTORE");
 
   // Step 3 state
   const [testUserId, setTestUserId] = useState("");
@@ -79,7 +109,7 @@ export default function ConnectGamePage() {
       : `/api/games/${id}/datastores`;
     const response = await fetch(url);
     if (!response.ok) {
-      setError((await readError(response)).error ?? "Failed to list data stores");
+      setError(await readError(response));
       return;
     }
     const body = await response.json();
@@ -99,7 +129,7 @@ export default function ConnectGamePage() {
       body: JSON.stringify({ name, universeId, apiKey }),
     });
     if (!response.ok) {
-      setError((await readError(response)).error ?? "Failed to connect game");
+      setError(await readError(response));
       setBusy(false);
       return;
     }
@@ -132,7 +162,7 @@ export default function ConnectGamePage() {
     });
     if (!response.ok) {
       const body = await readError(response);
-      setError(body.error ?? "Verification failed");
+      setError(body);
       if (body.code === "ENTRY_NOT_FOUND") {
         setShowSearchOffer(true);
       }
@@ -157,7 +187,7 @@ export default function ConnectGamePage() {
       const body = await response.json();
       setMatches(body.matches);
     } else {
-      setError((await readError(response)).error ?? "Search failed");
+      setError(await readError(response));
     }
     setBusy(false);
   }
@@ -170,31 +200,37 @@ export default function ConnectGamePage() {
         and verify against a real player before anything saves.
       </p>
       <Steps current={step} />
-      {error && <p className="error-text">{error}</p>}
+      {error && <ErrorNote error={error} />}
 
       {step === 1 && (
         <form onSubmit={handleConnect}>
           <div className="card rise" style={{ marginBottom: 16 }}>
-            <strong>Create a least-privilege Open Cloud API key first:</strong>
-            <ol style={{ color: "var(--dim)", fontSize: 14, lineHeight: 1.8 }}>
+            <strong>Create a least-privilege Open Cloud API key first</strong>
+            <ol style={{ color: "var(--dim)", fontSize: 14, lineHeight: 1.9 }}>
               <li>
-                Go to <code>create.roblox.com</code> → Dashboard → Open Cloud →
-                API Keys → Create API Key.
+                Go to <code>create.roblox.com</code> → Open Cloud → API Keys →
+                Create API Key.
               </li>
               <li>
-                Add the <strong>DataStores</strong> API system. Grant{" "}
-                <strong>read, list, and update</strong> plus the{" "}
-                <strong>version read/list</strong> operations (needed for the
-                version timeline and restores) — NOT create or delete.
+                Add the <strong>DataStores</strong> API system, scoped to{" "}
+                <strong>this experience only</strong>.
               </li>
               <li>
-                Restrict the key to <strong>this experience only</strong>.
+                Grant exactly these operations:
+                <div className="scope-chips">
+                  {KEY_SCOPES.map((s) => (
+                    <code key={s}>{s}</code>
+                  ))}
+                </div>
+                <strong style={{ color: "var(--danger-2)" }}>
+                  Do NOT grant create or delete.
+                </strong>
               </li>
               <li>
-                Under Security, add this server&apos;s IP address. Avoid
-                0.0.0.0/0.
+                Under Security, add this server&apos;s IP to the allowed list.
+                Avoid 0.0.0.0/0.
               </li>
-              <li>Set an expiration date and rotate when it expires.</li>
+              <li>Set an expiration date and rotate the key when it expires.</li>
             </ol>
           </div>
           <div className="card rise">
@@ -216,6 +252,11 @@ export default function ConnectGamePage() {
                 required
                 pattern="\d+"
               />
+              <p className="hint" style={{ marginTop: 6 }}>
+                This is your experience&apos;s Universe ID, not the Place ID. In
+                Creator Hub, open your experience, and copy the Universe ID
+                (⋯ menu → Copy Universe ID).
+              </p>
             </div>
             <div className="field">
               <label className="label">Open Cloud API key</label>
@@ -427,32 +468,40 @@ export default function ConnectGamePage() {
 
           {saved && verification && (
             <div className="banner banner-green rise" style={{ marginTop: 14 }}>
-              Config saved. Entry <code>{verification.entryKey}</code> fetched
-              successfully
-              {verification.versionId ? (
-                <>
-                  {" "}
-                  (version <code>{verification.versionId}</code>)
-                </>
-              ) : (
-                ""
-              )}
-              .
-              <pre
-                className="mono"
-                style={{
-                  background: "var(--bg)",
-                  border: "1px solid var(--line-soft)",
-                  borderRadius: 8,
-                  padding: 12,
-                  overflowX: "auto",
-                  maxHeight: 320,
-                  fontSize: 12,
-                }}
-              >
-                {JSON.stringify(verification.value, null, 2)?.slice(0, 4000)}
-              </pre>
-              <a href="/dashboard">Back to dashboard</a>
+              <strong>Connected. Found the player&apos;s save (showing a few fields).</strong>
+              <div style={{ marginTop: 12 }}>
+                <PlayerDataView data={verification.value} />
+              </div>
+              <details style={{ marginTop: 14 }}>
+                <summary className="hint" style={{ cursor: "pointer" }}>
+                  Advanced details (raw data &amp; version id)
+                </summary>
+                <p className="hint" style={{ marginTop: 8 }}>
+                  Entry <code>{verification.entryKey}</code>
+                  {verification.versionId && (
+                    <>
+                      {" "}· version <code>{verification.versionId}</code>
+                    </>
+                  )}
+                </p>
+                <pre
+                  className="mono"
+                  style={{
+                    background: "var(--bg)",
+                    border: "1px solid var(--line-soft)",
+                    borderRadius: 8,
+                    padding: 12,
+                    overflowX: "auto",
+                    maxHeight: 320,
+                    fontSize: 12,
+                  }}
+                >
+                  {JSON.stringify(verification.value, null, 2)?.slice(0, 4000)}
+                </pre>
+              </details>
+              <div style={{ marginTop: 12 }}>
+                <a href="/dashboard">Back to dashboard</a>
+              </div>
             </div>
           )}
         </div>

@@ -18,7 +18,8 @@ export type AuditAction =
   | "restore.written"
   | "restore.verified"
   | "restore.failed"
-  | "restore.undone";
+  | "restore.undone"
+  | "restore.detail_viewed";
 
 /**
  * Appends an audit log entry. This module exposes create only; AuditLog

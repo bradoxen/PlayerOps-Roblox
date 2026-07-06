@@ -31,7 +31,8 @@ export async function POST(
       (body.versionId === undefined && body.undoOperationId === undefined) ||
       (body.versionId !== undefined && typeof body.versionId !== "string") ||
       (body.undoOperationId !== undefined &&
-        typeof body.undoOperationId !== "string")
+        typeof body.undoOperationId !== "string") ||
+      (body.fields !== undefined && !Array.isArray(body.fields))
     ) {
       throw new HttpError(
         400,
@@ -41,6 +42,7 @@ export async function POST(
     const result = await executeRestore(auth, gameId, userId, {
       versionId: body.versionId,
       undoOperationId: body.undoOperationId,
+      fields: body.fields,
       confirmToken: body.confirmToken,
       idempotencyKey: body.idempotencyKey,
     });

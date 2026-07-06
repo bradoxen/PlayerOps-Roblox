@@ -41,7 +41,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div className="shell">
       <aside className="sidebar">
         <a className="wordmark" href="/dashboard">
-          Player<span>Ops</span>
+          <span className="logo-mark" aria-hidden="true" />
+          <span>
+            Player<span>Ops</span>
+          </span>
         </a>
         <div className="side-label">Console</div>
         {LINKS.map((link) => (

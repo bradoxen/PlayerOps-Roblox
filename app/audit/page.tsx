@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { formatWhen } from "@/lib/ui/time";
 
 const ACTIONS = [
   "game.connected",
@@ -74,6 +75,50 @@ function detailText(details: Record<string, unknown> | null): string {
     .filter((key) => details[key] !== undefined)
     .map((key) => `${key}=${JSON.stringify(details[key])}`)
     .join("  ");
+}
+
+/** A short human sentence describing what an audit entry means. */
+function actionSentence(entry: AuditEntry): string {
+  const who = entry.targetUserId ? `player ${entry.targetUserId}` : "a player";
+  const game = entry.gameName ?? "a game";
+  switch (entry.action) {
+    case "game.connected":
+      return `Connected ${game}`;
+    case "config.updated":
+      return `Updated ${game}'s data store settings`;
+    case "config.keys_searched":
+      return `Searched keys for ${who}`;
+    case "invite.created":
+      return "Created a staff invite";
+    case "staff.joined":
+      return "Joined the workspace";
+    case "player.lookup":
+      return `Looked up ${who}`;
+    case "player.viewed":
+      return `Viewed ${who}'s save`;
+    case "player.version_viewed":
+      return `Viewed an old version of ${who}'s save`;
+    case "restore.prepared":
+      return `Prepared a restore for ${who}`;
+    case "restore.started":
+      return `Started a restore for ${who}`;
+    case "restore.backup_created":
+      return `Backed up ${who}'s current save`;
+    case "restore.confirmed":
+      return `Confirmed a restore for ${who}`;
+    case "restore.written":
+      return `Wrote restored data for ${who}`;
+    case "restore.verified":
+      return `Restored ${who}`;
+    case "restore.failed":
+      return `A restore for ${who} did not complete`;
+    case "restore.undone":
+      return `Undid a restore for ${who}`;
+    case "restore.detail_viewed":
+      return `Viewed a past restore for ${who}`;
+    default:
+      return entry.action;
+  }
 }
 
 export default function AuditPage() {
@@ -201,41 +246,45 @@ export default function AuditPage() {
 
       {entries.length > 0 && (
         <div className="card rise">
-          {entries.map((entry) => (
-            <div key={entry.id} className="rowline">
-              <span className="timestamp">
-                {new Date(entry.createdAt).toISOString().replace("T", " ").slice(0, 19)}
-              </span>{" "}
-              <span className={actionBadgeClass(entry.action)}>{entry.action}</span>{" "}
-              <span style={{ color: "var(--dim)" }}>
-                by {entry.actorEmail ?? entry.actorId}
-              </span>
-              {entry.gameName && (
-                <span style={{ color: "var(--dim)" }}> · {entry.gameName}</span>
-              )}
-              {entry.targetUserId && (
-                <>
-                  {" "}
-                  · player <code>{entry.targetUserId}</code>
-                </>
-              )}
-              {entry.details && (
-                <div
-                  className="mono"
-                  style={{ color: "var(--faint)", fontSize: 11.5, marginTop: 3 }}
-                >
-                  {detailText(entry.details)}
+          {entries.map((entry) => {
+            const technical = entry.details ? detailText(entry.details) : "";
+            return (
+              <div key={entry.id} className="rowline">
+                <span className="timestamp">{formatWhen(entry.createdAt)}</span>{" "}
+                <span className={actionBadgeClass(entry.action)}>{entry.action}</span>{" "}
+                <span style={{ color: "var(--dim)" }}>
+                  by {entry.actorEmail ?? entry.actorId}
+                </span>
+                <div style={{ fontSize: 14, marginTop: 3 }}>
+                  {actionSentence(entry)}
                 </div>
-              )}
-              {entry.gameId && entry.targetUserId && (
-                <div style={{ fontSize: 12, marginTop: 3 }}>
-                  <a href={`/games/${entry.gameId}/players/${entry.targetUserId}`}>
-                    View player →
-                  </a>
-                </div>
-              )}
-            </div>
-          ))}
+                {technical && (
+                  <details style={{ marginTop: 3 }}>
+                    <summary className="hint" style={{ cursor: "pointer" }}>
+                      Technical details
+                    </summary>
+                    <div
+                      className="mono"
+                      style={{
+                        color: "var(--faint)",
+                        fontSize: 11.5,
+                        marginTop: 3,
+                      }}
+                    >
+                      {technical}
+                    </div>
+                  </details>
+                )}
+                {entry.gameId && entry.targetUserId && (
+                  <div style={{ fontSize: 12, marginTop: 3 }}>
+                    <a href={`/games/${entry.gameId}/players/${entry.targetUserId}`}>
+                      View player →
+                    </a>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       )}
 

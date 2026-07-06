@@ -4,6 +4,14 @@ import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import { AppShell } from "@/components/AppShell";
 import { JsonTree } from "@/components/JsonTree";
+import {
+  humanizeKey,
+  PlayerDataCompare,
+  PlayerDataView,
+  summarizeValue,
+} from "@/components/PlayerData";
+import { formatWhen } from "@/lib/ui/time";
+import { friendlyError } from "@/lib/ui/errorMessages";
 
 type EnvelopeInfo = {
   detected: boolean;
@@ -21,21 +29,6 @@ type SessionLockView = {
   };
 };
 
-type DiffEntry = {
-  path: string;
-  kind: "added" | "removed" | "changed";
-  before?: unknown;
-  after?: unknown;
-};
-
-type VersionDiffView = {
-  available: boolean;
-  dataField: string | null;
-  dataDiff: DiffEntry[];
-  envelopeDiff: DiffEntry[];
-  note?: string;
-};
-
 type EntryView = {
   found: boolean;
   deleted: boolean;
@@ -48,7 +41,6 @@ type EntryView = {
   envelope: EnvelopeInfo;
   sessionLock?: SessionLockView;
   message?: string;
-  diff?: VersionDiffView;
 };
 
 type VersionSummary = {
@@ -57,17 +49,20 @@ type VersionSummary = {
   state: string | null;
 };
 
-type RestoreSource = { versionId?: string; undoOperationId?: string };
+type RestoreSource = {
+  versionId?: string;
+  undoOperationId?: string;
+  fields?: string[];
+};
 
 type RestorePrepareView = {
   confirmToken: string;
-  confirmExpiresAt: string;
   source: { type: "version" | "backup"; id: string };
   target: { userId: string; username: string | null; displayName: string | null };
   entryKey: string;
   sessionLock: SessionLockView;
   currentVersionId: string | null;
-  diff: VersionDiffView;
+  fields: string[] | null;
   reauthActive: boolean;
 };
 
@@ -75,7 +70,6 @@ type RestoreResultView = {
   operationId: string;
   status: string;
   backupId: string;
-  fromVersionId: string;
   toVersionId: string | null;
   warning: string | null;
   failureReason: string | null;
@@ -86,171 +80,80 @@ type RestoreOperationView = {
   id: string;
   status: string;
   createdAt: string;
-  fromVersionId: string;
-  backupId: string;
   warning: string | null;
   failureReason: string | null;
   undoOfOperationId: string | null;
 };
 
-function formatRelative(iso: string): string {
-  const ms = Date.now() - new Date(iso).getTime();
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes} minute${minutes === 1 ? "" : "s"} ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
-  const days = Math.floor(hours / 24);
-  return `${days} day${days === 1 ? "" : "s"} ago`;
+type RestoreDetailView = {
+  operationId: string;
+  status: string;
+  createdAt: string;
+  fields: string[] | null;
+  sourceType: string | null;
+  beforeData: unknown;
+  libraryType: string;
+};
+
+type ChangedField = { field: string; from: string; to: string };
+
+/** Top-level fields that differ between a version and current (display only). */
+function changedFields(versionData: unknown, currentData: unknown): ChangedField[] {
+  const ver =
+    versionData && typeof versionData === "object" && !Array.isArray(versionData)
+      ? (versionData as Record<string, unknown>)
+      : {};
+  const cur =
+    currentData && typeof currentData === "object" && !Array.isArray(currentData)
+      ? (currentData as Record<string, unknown>)
+      : {};
+  const keys = [...new Set([...Object.keys(cur), ...Object.keys(ver)])];
+  const out: ChangedField[] = [];
+  for (const key of keys) {
+    if (JSON.stringify(cur[key]) !== JSON.stringify(ver[key])) {
+      // Restoring this version sets current -> the version's value.
+      out.push({
+        field: key,
+        from: summarizeValue(cur[key]),
+        to: summarizeValue(ver[key]),
+      });
+    }
+  }
+  return out;
 }
 
-function formatVersionTime(iso: string | null): string {
-  if (!iso) {
-    return "unknown time";
+/** The player's actual data (Data field for envelopes, whole value for plain). */
+function dataOf(entry: EntryView): unknown {
+  if (entry.envelope.detected && entry.envelope.dataField) {
+    const record = entry.value as Record<string, unknown> | null;
+    return record ? record[entry.envelope.dataField] : entry.value;
   }
-  const date = new Date(iso);
-  const absolute = new Intl.DateTimeFormat("en-GB", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: "UTC",
-  }).format(date);
-  return `${absolute} UTC — ${formatRelative(iso)}`;
+  return entry.value;
 }
 
 function SessionLockBanner({ lock }: { lock: SessionLockView }) {
-  const config = {
+  const cfg = {
     ACTIVE: { className: "banner banner-red", lamp: "lamp lamp-red" },
     INACTIVE: { className: "banner banner-green", lamp: "lamp lamp-green" },
     UNKNOWN: { className: "banner banner-amber", lamp: "lamp lamp-amber" },
   }[lock.status];
-
   let headline: string;
   if (lock.status === "INACTIVE") {
     headline = lock.details.staleLock
-      ? "No active session detected (a stale lock from a crashed server was found)"
-      : "No active session detected";
+      ? "Safe to restore — no active session (a stale lock from a crashed server was found)"
+      : "Safe to restore — player is not in game";
   } else if (lock.status === "ACTIVE") {
     const where =
-      lock.details.placeId !== null
-        ? ` (Place ${lock.details.placeId}${lock.details.jobId ? `, Job ${lock.details.jobId}` : ""})`
-        : "";
-    headline = `Player appears IN-GAME${where}`;
+      lock.details.placeId !== null ? ` (Place ${lock.details.placeId})` : "";
+    headline = `Player appears IN-GAME right now${where} — restore is blocked`;
   } else {
-    headline = "Cannot determine session status — treat as online";
+    headline = "Can't confirm if the player is online — restore is blocked to be safe";
   }
-
   return (
-    <div className={config.className}>
-      <span className={config.lamp} />
+    <div className={cfg.className}>
+      <span className={cfg.lamp} />
       <strong>{headline}</strong>
       <small>{lock.details.reason}</small>
-    </div>
-  );
-}
-
-const DIFF_CLASS: Record<DiffEntry["kind"], { row: string; symbol: string }> = {
-  added: { row: "diff-row diff-add", symbol: "+" },
-  removed: { row: "diff-row diff-del", symbol: "-" },
-  changed: { row: "diff-row diff-chg", symbol: "~" },
-};
-
-function shortValue(value: unknown): string {
-  const text = JSON.stringify(value);
-  if (text === undefined) {
-    return "undefined";
-  }
-  return text.length > 120 ? `${text.slice(0, 120)}...` : text;
-}
-
-function DiffRow({ entry }: { entry: DiffEntry }) {
-  const config = DIFF_CLASS[entry.kind];
-  return (
-    <li className={config.row}>
-      {config.symbol} {entry.path === "" ? "(root)" : entry.path}:{" "}
-      {entry.kind === "added" && <>(absent) -&gt; {shortValue(entry.after)}</>}
-      {entry.kind === "removed" && (
-        <>{shortValue(entry.before)} -&gt; (absent)</>
-      )}
-      {entry.kind === "changed" && (
-        <>
-          {shortValue(entry.before)} -&gt; {shortValue(entry.after)}
-        </>
-      )}
-    </li>
-  );
-}
-
-function VersionDiff({ diff }: { diff: VersionDiffView }) {
-  if (!diff.available) {
-    return <p className="empty">{diff.note ?? "Comparison unavailable."}</p>;
-  }
-  const totalChanges = diff.dataDiff.length + diff.envelopeDiff.length;
-  if (totalChanges === 0) {
-    return <p className="empty">This version is identical to the current data.</p>;
-  }
-  return (
-    <div>
-      {diff.dataField !== null && (
-        <p className="hint" style={{ marginTop: 0 }}>
-          Player data changes ({diff.dataDiff.length}); values shown as
-          selected version -&gt; current.
-        </p>
-      )}
-      {diff.dataDiff.length === 0 ? (
-        <p className="empty">
-          No changes in player data; unchanged fields are not listed.
-        </p>
-      ) : (
-        <ul className="diff-list">
-          {diff.dataDiff.map((entry) => (
-            <DiffRow key={`${entry.kind}:${entry.path}`} entry={entry} />
-          ))}
-        </ul>
-      )}
-      {diff.envelopeDiff.length > 0 && (
-        <details style={{ marginTop: 10 }}>
-          <summary className="hint" style={{ cursor: "pointer" }}>
-            Internal library fields ({diff.envelopeDiff.length} changes)
-          </summary>
-          <ul className="diff-list" style={{ marginTop: 6 }}>
-            {diff.envelopeDiff.map((entry) => (
-              <DiffRow key={`${entry.kind}:${entry.path}`} entry={entry} />
-            ))}
-          </ul>
-        </details>
-      )}
-    </div>
-  );
-}
-
-function EntryValue({ entry }: { entry: EntryView }) {
-  const { envelope } = entry;
-  if (!envelope.detected || envelope.dataField === null) {
-    return <JsonTree value={entry.value} label="value" />;
-  }
-  const record = entry.value as Record<string, unknown>;
-  const envelopeOnly: Record<string, unknown> = {};
-  for (const field of envelope.envelopeFields) {
-    envelopeOnly[field] = record[field];
-  }
-  return (
-    <div>
-      <h3 style={{ margin: "0 0 8px", fontSize: 15 }}>
-        Player data <code>{envelope.dataField}</code>
-      </h3>
-      <JsonTree value={record[envelope.dataField]} defaultOpenDepth={3} />
-      <details style={{ marginTop: 14 }}>
-        <summary className="hint" style={{ cursor: "pointer" }}>
-          Library envelope ({envelope.envelopeFields.join(", ")})
-        </summary>
-        <div style={{ marginTop: 6 }}>
-          <JsonTree value={envelopeOnly} defaultOpenDepth={1} />
-        </div>
-      </details>
     </div>
   );
 }
@@ -276,23 +179,51 @@ export default function PlayerViewPage() {
   const [needPassword, setNeedPassword] = useState(false);
   const [password, setPassword] = useState("");
   const [restores, setRestores] = useState<RestoreOperationView[] | null>(null);
+  const [busyField, setBusyField] = useState<string | null>(null);
+  const [fieldPicker, setFieldPicker] = useState<string | null>(null);
+  const [expandedOp, setExpandedOp] = useState<string | null>(null);
+  const [opDetail, setOpDetail] = useState<Record<string, RestoreDetailView>>({});
+  const [opDetailLoading, setOpDetailLoading] = useState(false);
+  const [role, setRole] = useState<"OWNER" | "SUPPORT" | null>(null);
+  const [gameName, setGameName] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch(`/api/games/${gameId}/players/${userId}/entry`).then(
-      async (response) => {
-        if (response.status === 401) {
-          window.location.href = "/login";
-          return;
-        }
-        const body = await response.json().catch(() => null);
-        if (!response.ok) {
-          setEntryError(body?.error ?? "Failed to fetch player data");
-          return;
-        }
-        setEntry(body.entry);
+    fetch("/api/auth/me").then(async (response) => {
+      if (response.ok) {
+        const body = await response.json();
+        setRole(body.user.role);
       }
-    );
+    });
+    fetch("/api/workspace/games").then(async (response) => {
+      if (response.ok) {
+        const body = await response.json();
+        const match = body.games.find(
+          (game: { id: string; name: string }) => game.id === gameId
+        );
+        if (match) {
+          setGameName(match.name);
+        }
+      }
+    });
+  }, [gameId]);
+
+  const loadEntry = useCallback(async () => {
+    const response = await fetch(`/api/games/${gameId}/players/${userId}/entry`);
+    if (response.status === 401) {
+      window.location.href = "/login";
+      return;
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      setEntryError(friendlyError(body));
+      return;
+    }
+    setEntry(body.entry);
   }, [gameId, userId]);
+
+  useEffect(() => {
+    loadEntry();
+  }, [loadEntry]);
 
   const loadVersions = useCallback(
     async (pageToken?: string) => {
@@ -302,7 +233,7 @@ export default function PlayerViewPage() {
       const response = await fetch(url);
       const body = await response.json().catch(() => null);
       if (!response.ok) {
-        setVersionsError(body?.error ?? "Failed to list versions");
+        setVersionsError(friendlyError(body));
         return;
       }
       setVersions((existing) =>
@@ -331,19 +262,25 @@ export default function PlayerViewPage() {
     loadRestores();
   }, [loadRestores]);
 
-  async function refreshAfterRestore() {
-    setViewingVersion(null);
-    const response = await fetch(`/api/games/${gameId}/players/${userId}/entry`);
+  async function openVersion(versionId: string) {
+    setBusyVersionId(versionId);
+    const response = await fetch(
+      `/api/games/${gameId}/players/${userId}/versions/${encodeURIComponent(versionId)}`
+    );
     const body = await response.json().catch(() => null);
-    if (response.ok) {
-      setEntry(body.entry);
+    if (!response.ok) {
+      setVersionsError(friendlyError(body));
+    } else {
+      setViewingVersion(body.entry);
+      setVersionsError(null);
+      setRestoreResult(null);
     }
-    await loadVersions();
-    await loadRestores();
+    setBusyVersionId(null);
   }
 
   async function startRestorePrepare(source: RestoreSource) {
     setRestoreBusy(true);
+    setBusyField(source.fields && source.fields.length === 1 ? source.fields[0] : null);
     setRestoreError(null);
     setRestoreResult(null);
     setNeedPassword(false);
@@ -356,8 +293,9 @@ export default function PlayerViewPage() {
       }
     );
     const body = await response.json().catch(() => null);
+    setBusyField(null);
     if (!response.ok) {
-      setRestoreError(body?.error ?? "Could not prepare the restore");
+      setRestoreError(friendlyError(body));
       setRestoreBusy(false);
       return;
     }
@@ -390,10 +328,8 @@ export default function PlayerViewPage() {
     if (!response.ok) {
       if (body?.code === "REAUTH_REQUIRED") {
         setNeedPassword(true);
-        setRestoreError("Please re-enter your password to continue.");
-      } else {
-        setRestoreError(body?.error ?? "Restore failed");
       }
+      setRestoreError(friendlyError(body));
       setRestoreBusy(false);
       return;
     }
@@ -402,9 +338,34 @@ export default function PlayerViewPage() {
     setRestoreSource(null);
     setRestoreBusy(false);
     if (body.result.status === "VERIFIED") {
-      await refreshAfterRestore();
-    } else {
+      setViewingVersion(null);
+      await loadEntry();
+      await loadVersions();
       await loadRestores();
+    } else {
+      // Reload the entry so the session-lock banner reflects reality (e.g.
+      // the restore was blocked because the player just came online).
+      await loadEntry();
+      await loadRestores();
+    }
+  }
+
+  async function toggleOpDetail(operationId: string) {
+    if (expandedOp === operationId) {
+      setExpandedOp(null);
+      return;
+    }
+    setExpandedOp(operationId);
+    if (!opDetail[operationId]) {
+      setOpDetailLoading(true);
+      const response = await fetch(
+        `/api/games/${gameId}/players/${userId}/restores/${operationId}`
+      );
+      const body = await response.json().catch(() => null);
+      if (response.ok) {
+        setOpDetail((existing) => ({ ...existing, [operationId]: body.detail }));
+      }
+      setOpDetailLoading(false);
     }
   }
 
@@ -418,7 +379,7 @@ export default function PlayerViewPage() {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      setRestoreError(body?.error ?? "Password check failed");
+      setRestoreError(friendlyError(body));
       setRestoreBusy(false);
       return;
     }
@@ -427,319 +388,528 @@ export default function PlayerViewPage() {
     setRestoreBusy(false);
   }
 
-  async function openVersion(versionId: string) {
-    setBusyVersionId(versionId);
-    const response = await fetch(
-      `/api/games/${gameId}/players/${userId}/versions/${encodeURIComponent(versionId)}?withDiff=1`
-    );
-    const body = await response.json().catch(() => null);
-    if (!response.ok) {
-      setVersionsError(body?.error ?? "Failed to fetch that version");
-    } else {
-      setViewingVersion(body.entry);
-      setVersionsError(null);
-    }
-    setBusyVersionId(null);
+  function cancelRestore() {
+    setRestorePrep(null);
+    setRestoreSource(null);
+    setRestoreError(null);
+    setNeedPassword(false);
   }
 
-  const displayed = viewingVersion ?? entry;
+  // Display-only "what will change" list for a whole-version restore, computed
+  // from the same data the compare view uses. Never affects what is sent.
+  const wholeVersionChanges =
+    restorePrep &&
+    (!restorePrep.fields || restorePrep.fields.length === 0) &&
+    restorePrep.source.type === "version" &&
+    viewingVersion &&
+    entry
+      ? changedFields(dataOf(viewingVersion), dataOf(entry))
+      : [];
 
   return (
     <AppShell>
-      <h1 className="page-title">
-        Player <code>{userId}</code>
-      </h1>
-      <p className="page-sub">
-        <a href="/players">← New lookup</a>
-        {entry && (
-          <>
-            {" "}
-            · store <code>{entry.dataStoreName}</code> · key{" "}
-            <code>{entry.entryKey}</code> ·{" "}
-            <span className="badge badge-blue">{entry.libraryType}</span>
-          </>
-        )}
-      </p>
-
-      {entryError && <p className="error-text">{entryError}</p>}
-      {!entry && !entryError && <p className="empty">Loading player data...</p>}
-
-      {entry?.sessionLock && <SessionLockBanner lock={entry.sessionLock} />}
-
-      {viewingVersion && (
-        <div className="banner banner-amber rise">
-          <strong>
-            Viewing old version <code>{viewingVersion.versionId}</code>
-          </strong>{" "}
-          from {formatVersionTime(viewingVersion.versionCreateTime)} (read
-          only).{" "}
-          <button
-            className="btn btn-ghost btn-sm"
-            type="button"
-            onClick={() => setViewingVersion(null)}
-          >
-            Back to current
-          </button>{" "}
-          {viewingVersion.versionId && (
-            <button
-              className="btn btn-danger btn-sm"
-              type="button"
-              disabled={restoreBusy}
-              onClick={() =>
-                startRestorePrepare({ versionId: viewingVersion.versionId! })
-              }
-            >
-              Restore this version...
-            </button>
-          )}
-        </div>
-      )}
-
-      {restoreError && !restorePrep && (
-        <p className="error-text">{restoreError}</p>
-      )}
-
-      {restorePrep && (
-        <section className="hazard rise" style={{ marginBottom: 16 }}>
-          <h2 style={{ margin: "8px 0 10px", fontSize: 19 }}>Confirm restore</h2>
-          <p>
-            Target player:{" "}
-            <strong>
-              {restorePrep.target.displayName ?? "(username unavailable)"}
-            </strong>
-            {restorePrep.target.username && (
-              <> (@{restorePrep.target.username})</>
-            )}{" "}
-            · UserId <code>{restorePrep.target.userId}</code> · key{" "}
-            <code>{restorePrep.entryKey}</code>
-          </p>
-          <p className="hint">
-            Restoring from{" "}
-            {restorePrep.source.type === "version" ? (
-              <>
-                version <code>{restorePrep.source.id}</code>
-              </>
-            ) : (
-              <>
-                backup <code>{restorePrep.source.id}</code> (undo)
-              </>
-            )}
-            . A backup of the current data is taken automatically before
-            writing.
-          </p>
-          <SessionLockBanner lock={restorePrep.sessionLock} />
-          <h3 style={{ fontSize: 15, margin: "14px 0 8px" }}>What will change</h3>
-          <VersionDiff diff={restorePrep.diff} />
-          {restoreError && <p className="error-text">{restoreError}</p>}
-          {needPassword ? (
-            <div style={{ marginTop: 14 }}>
-              <label className="label">
-                Re-enter your password to enable the restore
-              </label>
-              <input
-                className="input"
-                style={{ maxWidth: 260, display: "inline-block" }}
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-              />{" "}
-              <button
-                className="btn"
-                type="button"
-                onClick={submitReauth}
-                disabled={restoreBusy || password.length === 0}
-              >
-                Confirm password
-              </button>
-            </div>
-          ) : (
-            <button
-              className="btn btn-danger"
-              type="button"
-              onClick={executePreparedRestore}
-              disabled={restoreBusy}
-              style={{ marginTop: 8 }}
-            >
-              {restoreBusy ? "Restoring..." : "I checked the diff. Restore now."}
-            </button>
-          )}{" "}
-          <button
-            className="btn btn-ghost"
-            type="button"
-            onClick={() => {
-              setRestorePrep(null);
-              setRestoreSource(null);
-              setRestoreError(null);
-            }}
-            disabled={restoreBusy}
-            style={{ marginTop: 8 }}
-          >
-            Cancel
-          </button>
-        </section>
-      )}
-
-      {restoreResult && (
-        <div
-          className={`banner rise ${restoreResult.status === "VERIFIED" ? "banner-green" : "banner-red"}`}
-        >
-          <strong>
-            Restore {restoreResult.status}
-            {restoreResult.replayed ? " (replayed, no new write)" : ""}
-          </strong>
-          {restoreResult.failureReason && (
-            <p style={{ margin: "6px 0 0" }}>{restoreResult.failureReason}</p>
-          )}
-          {restoreResult.warning && (
-            <p
-              className="banner banner-amber"
-              style={{ margin: "10px 0 0" }}
-            >
-              <strong>Warning:</strong> {restoreResult.warning}
-            </p>
-          )}
-          <small>
-            operation {restoreResult.operationId} · backup{" "}
-            {restoreResult.backupId} · from {restoreResult.fromVersionId}
-            {restoreResult.toVersionId && <> · to {restoreResult.toVersionId}</>}
-          </small>
-        </div>
-      )}
-
-      {displayed && !displayed.found && (
-        <div className="card rise">
-          <p className="empty" style={{ padding: 0 }}>
-            {displayed.message ?? "No save data found for this player."}
-          </p>
-        </div>
-      )}
-
-      {displayed && displayed.found && (
-        <div className="card rise">
-          {displayed.deleted && (
-            <p className="error-text" style={{ marginTop: 0 }}>
-              This entry appears to be deleted; the data below may be its last
-              known state.
-            </p>
-          )}
-          {!viewingVersion && displayed.versionCreateTime && (
-            <p className="timestamp" style={{ marginTop: 0 }}>
-              Current version <code>{displayed.versionId}</code> from{" "}
-              {formatVersionTime(displayed.versionCreateTime)}
-            </p>
-          )}
-          {viewingVersion?.diff && (
+      <div className="content-col">
+        <h1 className="page-title">
+          {entry ? "Player save" : "Loading…"}
+        </h1>
+        <p className="page-sub">
+          <a href="/players">← New lookup</a>
+          {gameName && <> · {gameName}</>}
+          {entry && (
             <>
-              <h3 style={{ fontSize: 15, margin: "0 0 8px" }}>
-                Current vs selected version
-              </h3>
-              <VersionDiff diff={viewingVersion.diff} />
-              <hr className="divider" />
+              {" "}· UserId <code>{userId}</code>
+              {role === "OWNER" && (
+                <>
+                  {" "}·{" "}
+                  <span className="badge badge-blue">{entry.libraryType}</span>
+                </>
+              )}
             </>
           )}
-          <EntryValue entry={displayed} />
-        </div>
-      )}
+        </p>
 
-      <h2 style={{ fontSize: 19, margin: "30px 0 10px" }}>
-        Version history <span className="hint">(last 30 days)</span>
-      </h2>
-      {versionsError && <p className="error-text">{versionsError}</p>}
-      {versions === null && !versionsError && (
-        <p className="empty">Loading versions...</p>
-      )}
-      {versions !== null && versions.length === 0 && (
-        <p className="empty">No versions found in the last 30 days.</p>
-      )}
-      {versions !== null && versions.length > 0 && (
-        <div className="card rise">
-          {versions.map((version) => (
-            <div key={version.versionId} className="rowline">
+        {entryError && <p className="error-text">{entryError}</p>}
+        {!entry && !entryError && <p className="empty">Loading player data…</p>}
+
+        {entry?.sessionLock && <SessionLockBanner lock={entry.sessionLock} />}
+
+        {/* ---- restore confirm (hazard) ---- */}
+        {restorePrep && (
+          <section className="hazard rise" style={{ marginBottom: 18 }}>
+            <h2 style={{ margin: "8px 0 12px", fontSize: 20 }}>
+              Confirm restore
+            </h2>
+            <p>
+              Player{" "}
+              <strong>
+                {restorePrep.target.displayName ?? `UserId ${restorePrep.target.userId}`}
+              </strong>
+              {restorePrep.target.username && <> (@{restorePrep.target.username})</>}
+            </p>
+            <p className="hint">
+              {restorePrep.fields && restorePrep.fields.length > 0 ? (
+                <>
+                  Restoring{" "}
+                  <strong style={{ color: "var(--warn)" }}>
+                    {restorePrep.fields.map(humanizeKey).join(", ")}
+                  </strong>{" "}
+                  from this version. Every other field keeps its current value.
+                </>
+              ) : restorePrep.source.type === "backup" ? (
+                <>Undoing a previous restore (returns the whole save to its pre-restore state).</>
+              ) : (
+                <>Restoring the whole save to this version.</>
+              )}{" "}
+              A backup of the current data is taken automatically first.
+            </p>
+            <SessionLockBanner lock={restorePrep.sessionLock} />
+            {wholeVersionChanges.length > 0 && (
+              <div style={{ margin: "4px 0 10px" }}>
+                <div className="label" style={{ marginBottom: 4 }}>
+                  What will change
+                </div>
+                <ul className="change-list">
+                  {wholeVersionChanges.map((change) => (
+                    <li key={change.field}>
+                      {humanizeKey(change.field)}:{" "}
+                      <span className="change-from">{change.from}</span> →{" "}
+                      <span className="change-to">{change.to}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {restoreError && <p className="error-text">{restoreError}</p>}
+            {needPassword ? (
+              <div style={{ marginTop: 8 }}>
+                <label className="label">
+                  Re-enter your password to enable the restore
+                </label>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="input"
+                    style={{ maxWidth: 260 }}
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    autoComplete="current-password"
+                  />
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={submitReauth}
+                    disabled={restoreBusy || password.length === 0}
+                  >
+                    Confirm password
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", gap: 10, marginTop: 8, flexWrap: "wrap" }}>
+                <button
+                  className="btn btn-danger"
+                  type="button"
+                  onClick={executePreparedRestore}
+                  disabled={restoreBusy}
+                >
+                  {restoreBusy ? "Restoring…" : "Yes, restore now"}
+                </button>
+                <button
+                  className="btn btn-ghost"
+                  type="button"
+                  onClick={cancelRestore}
+                  disabled={restoreBusy}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </section>
+        )}
+
+        {restoreError && !restorePrep && <p className="error-text">{restoreError}</p>}
+
+        {restoreResult && (
+          <div
+            className={`banner rise ${restoreResult.status === "VERIFIED" ? "banner-green" : "banner-red"}`}
+          >
+            <strong>
+              {restoreResult.status === "VERIFIED"
+                ? "✓ Restore complete"
+                : `Restore ${restoreResult.status.toLowerCase()}`}
+              {restoreResult.replayed ? " (already done — no new write)" : ""}
+            </strong>
+            {restoreResult.failureReason && (
+              <p style={{ margin: "6px 0 0" }}>{restoreResult.failureReason}</p>
+            )}
+            {restoreResult.warning && (
+              <p className="banner banner-amber" style={{ margin: "10px 0 0" }}>
+                <strong>Heads up:</strong> {restoreResult.warning}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* ---- current save ---- */}
+        {entry && !entry.found && (
+          <div className="card rise">
+            <p className="empty" style={{ padding: 0 }}>
+              {entry.message ?? "No save data found for this player."}
+            </p>
+          </div>
+        )}
+
+        {entry && entry.found && !viewingVersion && (
+          <div className="card rise">
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "baseline",
+                gap: 12,
+                marginBottom: 6,
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: 19 }}>Current save</h2>
+              <span className="timestamp">
+                saved {formatWhen(entry.versionCreateTime)}
+              </span>
+            </div>
+            {entry.deleted && (
+              <p className="error-text">
+                This entry looks deleted; the data below may be its last known
+                state.
+              </p>
+            )}
+            <PlayerDataView
+              data={dataOf(entry)}
+              disabled={restoreBusy || (versions?.length ?? 0) < 2}
+              onRestoreField={(field) => {
+                setFieldPicker(field);
+                setViewingVersion(null);
+                setRestoreResult(null);
+                setRestoreError(null);
+              }}
+            />
+            {(versions?.length ?? 0) < 2 && (
+              <p className="hint" style={{ marginTop: 10 }}>
+                Restore needs an earlier saved version to restore from. None yet.
+              </p>
+            )}
+            {entry.envelope.detected && (
+              <details style={{ marginTop: 16 }}>
+                <summary className="hint" style={{ cursor: "pointer" }}>
+                  Advanced · library envelope ({entry.envelope.envelopeFields.join(", ")})
+                </summary>
+                <div style={{ marginTop: 8 }}>
+                  <JsonTree value={entry.value} defaultOpenDepth={1} />
+                </div>
+              </details>
+            )}
+          </div>
+        )}
+
+        {/* ---- pick which version to restore a single field from ---- */}
+        {fieldPicker && versions && (
+          <div className="card rise" style={{ marginTop: 14 }}>
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "baseline",
+                gap: 12,
+              }}
+            >
+              <h3 style={{ margin: 0, fontSize: 17 }}>
+                Restore <span style={{ color: "var(--accent-2)" }}>{humanizeKey(fieldPicker)}</span>
+              </h3>
               <button
                 className="btn btn-ghost btn-sm"
                 type="button"
-                onClick={() => openVersion(version.versionId)}
-                disabled={busyVersionId !== null}
-                style={{ marginRight: 10 }}
+                onClick={() => setFieldPicker(null)}
               >
-                {busyVersionId === version.versionId ? "Loading..." : "View"}
+                ✕ Cancel
               </button>
-              <span className="timestamp">
-                {formatVersionTime(version.createTime)}
-              </span>{" "}
-              <code style={{ fontSize: 11 }}>{version.versionId}</code>
-              {version.state === "DELETED" && (
-                <span className="badge badge-red" style={{ marginLeft: 8 }}>
-                  deleted
-                </span>
+            </div>
+            <p className="hint" style={{ marginTop: 6 }}>
+              Choose the save to restore <strong>{humanizeKey(fieldPicker)}</strong> from.
+              Only this field changes — everything else stays as it is now. You&apos;ll
+              see the exact value and confirm on the next screen.
+            </p>
+            <div style={{ marginTop: 6 }}>
+              {versions.slice(1).map((version) => (
+                <div
+                  key={version.versionId}
+                  className="rowline"
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 12,
+                  }}
+                >
+                  <span className="timestamp">{formatWhen(version.createTime)}</span>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={() => {
+                      const field = fieldPicker;
+                      setFieldPicker(null);
+                      startRestorePrepare({
+                        versionId: version.versionId,
+                        fields: [field],
+                      });
+                    }}
+                  >
+                    Use this save
+                  </button>
+                </div>
+              ))}
+              {versions.length < 2 && (
+                <p className="empty">No earlier versions to restore from.</p>
               )}
             </div>
-          ))}
-        </div>
-      )}
-      {nextPageToken && (
-        <button
-          className="btn btn-ghost"
-          style={{ marginTop: 12 }}
-          type="button"
-          onClick={() => loadVersions(nextPageToken)}
-        >
-          Load older versions
-        </button>
-      )}
+          </div>
+        )}
 
-      <h2 style={{ fontSize: 19, margin: "30px 0 10px" }}>Restore history</h2>
-      {restores === null && <p className="empty">Loading...</p>}
-      {restores !== null && restores.length === 0 && (
-        <p className="empty">No restores have been performed for this player.</p>
-      )}
-      {restores !== null && restores.length > 0 && (
-        <div className="card rise">
-          {restores.map((operation) => (
-            <div key={operation.id} className="rowline">
-              <span
-                className={`badge ${
-                  operation.status === "VERIFIED"
-                    ? "badge-green"
-                    : operation.status === "FAILED"
-                      ? "badge-red"
-                      : operation.status === "UNDONE"
-                        ? "badge-amber"
-                        : "badge"
-                }`}
+        {/* ---- compare a selected version (per-field restore) ---- */}
+        {viewingVersion && entry && (
+          <div className="card rise">
+            <div
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "baseline",
+                gap: 12,
+                marginBottom: 4,
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: 19 }}>Compare & restore</h2>
+              <button
+                className="btn btn-ghost btn-sm"
+                type="button"
+                onClick={() => setViewingVersion(null)}
               >
-                {operation.status}
-              </span>{" "}
-              <span className="timestamp">
-                {formatVersionTime(operation.createdAt)}
-              </span>{" "}
-              · from <code style={{ fontSize: 11 }}>{operation.fromVersionId}</code>
-              {operation.undoOfOperationId && (
-                <span className="hint"> (undo of {operation.undoOfOperationId})</span>
-              )}
-              {operation.warning && (
-                <span style={{ color: "var(--warn)" }}> ⚠ {operation.warning}</span>
-              )}
-              {operation.failureReason && (
-                <span className="error-text"> ({operation.failureReason})</span>
-              )}{" "}
-              {operation.status === "VERIFIED" && (
+                ✕ Close
+              </button>
+            </div>
+            <p className="hint" style={{ marginTop: 0 }}>
+              Version from {formatWhen(viewingVersion.versionCreateTime)}. Restore
+              individual fields, or the whole version.
+            </p>
+            <div style={{ margin: "12px 0 18px" }}>
+              <button
+                className="btn btn-danger"
+                type="button"
+                disabled={restoreBusy}
+                onClick={() =>
+                  viewingVersion.versionId &&
+                  startRestorePrepare({ versionId: viewingVersion.versionId })
+                }
+              >
+                Restore entire version
+              </button>
+            </div>
+            <PlayerDataCompare
+              currentData={dataOf(entry)}
+              versionData={dataOf(viewingVersion)}
+              busyField={busyField}
+              disabled={restoreBusy}
+              onRestoreField={(field) =>
+                viewingVersion.versionId &&
+                startRestorePrepare({
+                  versionId: viewingVersion.versionId,
+                  fields: [field],
+                })
+              }
+            />
+          </div>
+        )}
+
+        {/* ---- version history ---- */}
+        <div className="section-head">Version history · last 30 days</div>
+        {versionsError && <p className="error-text">{versionsError}</p>}
+        {versions === null && !versionsError && (
+          <p className="empty">Loading versions…</p>
+        )}
+        {versions !== null && versions.length === 0 && (
+          <p className="empty">No saved versions in the last 30 days.</p>
+        )}
+        {versions !== null && versions.length > 0 && (
+          <div className="card rise" style={{ padding: "8px 20px" }}>
+            {versions.map((version, index) => (
+              <div
+                key={version.versionId}
+                className="rowline"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                }}
+              >
+                <span>
+                  <span className="timestamp">{formatWhen(version.createTime)}</span>
+                  {index === 0 && (
+                    <span className="badge badge-blue" style={{ marginLeft: 9 }}>
+                      current
+                    </span>
+                  )}
+                  {version.state === "DELETED" && (
+                    <span className="badge badge-red" style={{ marginLeft: 9 }}>
+                      deleted
+                    </span>
+                  )}
+                </span>
                 <button
                   className="btn btn-ghost btn-sm"
                   type="button"
-                  disabled={restoreBusy}
-                  onClick={() =>
-                    startRestorePrepare({ undoOperationId: operation.id })
-                  }
+                  onClick={() => openVersion(version.versionId)}
+                  disabled={busyVersionId !== null}
                 >
-                  Undo
+                  {busyVersionId === version.versionId
+                    ? "Loading…"
+                    : "Compare & restore"}
                 </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+              </div>
+            ))}
+          </div>
+        )}
+        {nextPageToken && (
+          <button
+            className="btn btn-ghost"
+            style={{ marginTop: 12 }}
+            type="button"
+            onClick={() => loadVersions(nextPageToken)}
+          >
+            Load older versions
+          </button>
+        )}
+
+        {/* ---- restore history ---- */}
+        <div className="section-head">Restore history</div>
+        {restores === null && <p className="empty">Loading…</p>}
+        {restores !== null && restores.length === 0 && (
+          <p className="empty">No restores yet for this player.</p>
+        )}
+        {restores !== null && restores.length > 0 && (
+          <div className="card rise" style={{ padding: "8px 20px" }}>
+            {restores.map((operation) => {
+              const detail = opDetail[operation.id];
+              const open = expandedOp === operation.id;
+              return (
+                <div key={operation.id} className="rowline">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleOpDetail(operation.id)}
+                      style={{
+                        background: "none",
+                        border: 0,
+                        color: "inherit",
+                        cursor: "pointer",
+                        textAlign: "left",
+                        padding: 0,
+                        fontFamily: "inherit",
+                        fontSize: "inherit",
+                        flex: 1,
+                      }}
+                    >
+                      <span style={{ color: "var(--accent-2)", marginRight: 8 }}>
+                        {open ? "▾" : "▸"}
+                      </span>
+                      <span
+                        className={`badge ${
+                          operation.status === "VERIFIED"
+                            ? "badge-green"
+                            : operation.status === "FAILED"
+                              ? "badge-red"
+                              : operation.status === "UNDONE"
+                                ? "badge-amber"
+                                : "badge"
+                        }`}
+                      >
+                        {operation.status}
+                      </span>{" "}
+                      <span className="timestamp">
+                        {formatWhen(operation.createdAt)}
+                      </span>
+                      {operation.undoOfOperationId && (
+                        <span className="hint"> · undo</span>
+                      )}
+                    </button>
+                    {operation.status === "VERIFIED" && (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        type="button"
+                        disabled={restoreBusy}
+                        onClick={() =>
+                          startRestorePrepare({ undoOperationId: operation.id })
+                        }
+                      >
+                        Undo
+                      </button>
+                    )}
+                  </div>
+                  {operation.warning && (
+                    <div style={{ color: "var(--warn)", fontSize: 13, marginTop: 4 }}>
+                      ⚠ {operation.warning}
+                    </div>
+                  )}
+                  {operation.failureReason && (
+                    <div className="error-text" style={{ marginTop: 4 }}>
+                      {operation.failureReason}
+                    </div>
+                  )}
+                  {open && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 12,
+                        borderTop: "1px solid var(--line-soft)",
+                      }}
+                    >
+                      {!detail && opDetailLoading && (
+                        <p className="empty">Loading…</p>
+                      )}
+                      {detail && (
+                        <>
+                          <p className="hint" style={{ marginTop: 0 }}>
+                            {detail.fields && detail.fields.length > 0 ? (
+                              <>
+                                Restored:{" "}
+                                <strong>
+                                  {detail.fields.map(humanizeKey).join(", ")}
+                                </strong>
+                                .{" "}
+                              </>
+                            ) : detail.sourceType === "backup" ? (
+                              <>Undo of an earlier restore. </>
+                            ) : (
+                              <>Restored the whole save. </>
+                            )}
+                            Below is what the player had{" "}
+                            <strong>right before this restore</strong>:
+                          </p>
+                          <PlayerDataView data={detail.beforeData} />
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </AppShell>
   );
 }

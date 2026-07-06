@@ -204,7 +204,8 @@ function wireDataStore(seedOperations: Record<string, unknown>[] = []) {
 function validToken(
   sourceType: string,
   sourceId: string,
-  currentVersionId: string | null = "cur-1"
+  currentVersionId: string | null = "cur-1",
+  fields: string[] | null = null
 ): string {
   return createConfirmationToken({
     g: GAME_ID,
@@ -212,6 +213,7 @@ function validToken(
     st: sourceType,
     sid: sourceId,
     cv: currentVersionId,
+    f: fields ? [...fields].sort().join(",") : null,
   }).token;
 }
 
@@ -272,6 +274,32 @@ describe("buildRestorePayload (splice correctness)", () => {
       buildRestorePayload(profilestoreCurrent, { Data: "not-an-object" }, "PROFILESTORE")
     ).toThrow("Cannot splice");
   });
+
+  it("per-field restore takes only the named field, keeping every other current value", () => {
+    const current = {
+      Data: { coins: 50, inventory: [], level: 9 },
+      MetaData: { x: 1 },
+    };
+    const source = {
+      Data: { coins: 1700, inventory: ["sword"], level: 1 },
+      MetaData: { x: 999 },
+    };
+    const payload = buildRestorePayload(current, source, "PROFILESTORE", [
+      "coins",
+    ]) as Record<string, unknown>;
+    // only coins comes from source; inventory, level and envelope stay current
+    expect(payload.Data).toEqual({ coins: 1700, inventory: [], level: 9 });
+    expect(payload.MetaData).toEqual({ x: 1 });
+  });
+
+  it("per-field restore of a field absent in the source removes it from current", () => {
+    const current = { Data: { coins: 50, temp: true }, MetaData: {} };
+    const source = { Data: { coins: 1700 }, MetaData: {} };
+    const payload = buildRestorePayload(current, source, "PROFILESTORE", [
+      "temp",
+    ]) as Record<string, unknown>;
+    expect(payload.Data).toEqual({ coins: 50 });
+  });
 });
 
 describe("executeRestore state machine", () => {
@@ -280,6 +308,7 @@ describe("executeRestore state machine", () => {
     const client = stubClient();
     client.getEntry
       .mockResolvedValueOnce(entryRecord()) // CHECK
+      .mockResolvedValueOnce(entryRecord()) // RECHECK guard (unchanged)
       .mockResolvedValueOnce(entryRecord({ value: SPLICED, versionId: "new-9" })); // VERIFY
     client.getEntryVersion.mockResolvedValue(
       entryRecord({ value: profilestoreOld, versionId: "rev-old" })
@@ -329,6 +358,148 @@ describe("executeRestore state machine", () => {
       "restore.written",
       "restore.verified",
     ]);
+  });
+
+  it("per-field restore writes only the chosen field and keeps the rest current", async () => {
+    wireDataStore();
+    const currentVal = {
+      Data: { coins: 50, inventory: [] },
+      MetaData: { m: 1 },
+      GlobalUpdates: [0, []],
+    };
+    const oldVal = {
+      Data: { coins: 1700, inventory: ["sword"] },
+      MetaData: { m: 2 },
+      GlobalUpdates: [1, []],
+    };
+    const merged = { ...currentVal, Data: { coins: 1700, inventory: [] } };
+    const client = stubClient();
+    client.getEntry
+      .mockResolvedValueOnce(entryRecord({ value: currentVal })) // CHECK
+      .mockResolvedValueOnce(entryRecord({ value: currentVal })) // RECHECK guard
+      .mockResolvedValueOnce(entryRecord({ value: merged, versionId: "new-1" })); // VERIFY
+    client.getEntryVersion.mockResolvedValue(
+      entryRecord({ value: oldVal, versionId: "rev-old" })
+    );
+    client.updateEntry.mockResolvedValue(
+      entryRecord({ value: merged, versionId: "new-1" })
+    );
+
+    const response = await executeRoute(
+      authedRequest(`/api/games/${GAME_ID}/players/${USER_ID}/restore/execute`, {
+        method: "POST",
+        body: {
+          versionId: "rev-old",
+          fields: ["coins"],
+          confirmToken: validToken("version", "rev-old", "cur-1", ["coins"]),
+          idempotencyKey: "idem-field-1",
+        },
+      }),
+      ctx()
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.result.status).toBe("VERIFIED");
+    const payload = client.updateEntry.mock.calls[0][2] as Record<string, unknown>;
+    // coins came from the old version; inventory + envelope stayed current
+    expect(payload.Data).toEqual({ coins: 1700, inventory: [] });
+    expect(payload.MetaData).toEqual({ m: 1 });
+  });
+
+  it("rejects a per-field execute whose token was issued for a full restore", async () => {
+    wireDataStore();
+    const client = stubClient();
+    client.getEntry.mockResolvedValue(entryRecord());
+    client.getEntryVersion.mockResolvedValue(
+      entryRecord({ value: profilestoreOld, versionId: "rev-old" })
+    );
+
+    const response = await executeRoute(
+      authedRequest(`/api/games/${GAME_ID}/players/${USER_ID}/restore/execute`, {
+        method: "POST",
+        body: {
+          versionId: "rev-old",
+          fields: ["coins"],
+          confirmToken: validToken("version", "rev-old"), // f = null (full)
+          idempotencyKey: "idem-fieldtamper-1",
+        },
+      }),
+      ctx()
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.result.status).toBe("FAILED");
+    expect(body.result.failureReason).toContain("Confirmation token");
+    expect(client.updateEntry).not.toHaveBeenCalled();
+  });
+
+  it("blocks the write if the entry changes between the check and the write (player rejoined)", async () => {
+    wireDataStore();
+    const client = stubClient();
+    client.getEntry
+      .mockResolvedValueOnce(entryRecord()) // CHECK: inactive, cur-1
+      .mockResolvedValueOnce(entryRecord({ versionId: "cur-2" })); // RECHECK: version changed!
+    client.getEntryVersion.mockResolvedValue(
+      entryRecord({ value: profilestoreOld, versionId: "rev-old" })
+    );
+
+    const response = await executeRoute(
+      authedRequest(`/api/games/${GAME_ID}/players/${USER_ID}/restore/execute`, {
+        method: "POST",
+        body: {
+          versionId: "rev-old",
+          confirmToken: validToken("version", "rev-old"),
+          idempotencyKey: "idem-recheck-1",
+        },
+      }),
+      ctx()
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.result.status).toBe("FAILED");
+    expect(body.result.failureReason).toMatch(/changed a moment ago|came online/);
+    expect(client.updateEntry).not.toHaveBeenCalled();
+    // A backup was still taken (before the guard); no write happened.
+    expect(dbMock.prisma.backup.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks the write if a live session lock appears at the final re-check", async () => {
+    wireDataStore();
+    const liveEnvelope = {
+      ...profilestoreCurrent,
+      MetaData: {
+        ...CURRENT_META,
+        ActiveSession: [123456, "job-live", "sess-live"],
+        LastUpdate: Math.floor(Date.now() / 1000) - 5,
+      },
+    };
+    const client = stubClient();
+    client.getEntry
+      .mockResolvedValueOnce(entryRecord()) // CHECK: inactive
+      .mockResolvedValueOnce(entryRecord({ value: liveEnvelope })); // RECHECK: now ACTIVE
+    client.getEntryVersion.mockResolvedValue(
+      entryRecord({ value: profilestoreOld, versionId: "rev-old" })
+    );
+
+    const response = await executeRoute(
+      authedRequest(`/api/games/${GAME_ID}/players/${USER_ID}/restore/execute`, {
+        method: "POST",
+        body: {
+          versionId: "rev-old",
+          confirmToken: validToken("version", "rev-old"),
+          idempotencyKey: "idem-recheck-2",
+        },
+      }),
+      ctx()
+    );
+
+    const body = await response.json();
+    expect(body.result.status).toBe("FAILED");
+    expect(body.result.failureReason).toContain("came online");
+    expect(client.updateEntry).not.toHaveBeenCalled();
   });
 
   it("aborts on an ACTIVE session lock before any backup or write", async () => {
@@ -425,6 +596,7 @@ describe("executeRestore state machine", () => {
     const client = stubClient();
     client.getEntry
       .mockResolvedValueOnce(entryRecord()) // CHECK
+      .mockResolvedValueOnce(entryRecord()) // RECHECK guard
       .mockResolvedValueOnce(entryRecord({ value: profilestoreCurrent })); // VERIFY: unchanged!
     client.getEntryVersion.mockResolvedValue(
       entryRecord({ value: profilestoreOld, versionId: "rev-old" })
@@ -472,6 +644,7 @@ describe("executeRestore state machine", () => {
     };
     client.getEntry
       .mockResolvedValueOnce(entryRecord()) // CHECK: inactive (stale)
+      .mockResolvedValueOnce(entryRecord()) // RECHECK guard: still inactive
       .mockResolvedValueOnce(
         entryRecord({ value: verifiedWithLiveSession, versionId: "new-9" })
       );
@@ -532,6 +705,7 @@ describe("executeRestore state machine", () => {
     const undone = { ...SPLICED, Data: CURRENT_DATA };
     client.getEntry
       .mockResolvedValueOnce(nowCurrent) // CHECK
+      .mockResolvedValueOnce(nowCurrent) // RECHECK guard (unchanged)
       .mockResolvedValueOnce(entryRecord({ value: undone, versionId: "new-10" }));
     client.updateEntry.mockResolvedValue(
       entryRecord({ value: undone, versionId: "new-10" })

@@ -36,9 +36,12 @@ function RegisterForm() {
   return (
     <div className="auth-wrap">
       <div className="auth-card rise">
-        <h1 className="auth-mark">
-          Player<span>Ops</span>
-        </h1>
+        <div className="auth-brand">
+          <span className="logo-mark lg" aria-hidden="true" />
+          <h1 className="auth-mark">
+            Player<span>Ops</span>
+          </h1>
+        </div>
         <p className="auth-sub">
           {inviteToken ? "Join workspace · support" : "Create account"}
         </p>

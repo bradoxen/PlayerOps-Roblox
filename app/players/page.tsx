@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { AppShell } from "@/components/AppShell";
+import { friendlyError } from "@/lib/ui/errorMessages";
 
 type GameOption = {
   id: string;
@@ -61,7 +62,7 @@ export default function PlayerSearchPage() {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
-      setError(body?.error ?? "Lookup failed");
+      setError(friendlyError(body));
       setBusy(false);
       return;
     }
@@ -95,22 +96,28 @@ export default function PlayerSearchPage() {
         <form onSubmit={handleSearch}>
           <div className="field">
             <label className="label">Game</label>
-            <select
-              className="select"
-              value={gameId}
-              onChange={(e) => {
-                setGameId(e.target.value);
-                setConfirmation(null);
-              }}
-            >
-              <option value="">Select a game...</option>
-              {(games ?? []).map((game) => (
-                <option key={game.id} value={game.id}>
-                  {game.name}
-                  {game.hasConfig ? "" : " (not configured)"}
-                </option>
-              ))}
-            </select>
+            {games === null ? (
+              <div className="select" style={{ color: "var(--faint)" }}>
+                Loading your games…
+              </div>
+            ) : (
+              <select
+                className="select"
+                value={gameId}
+                onChange={(e) => {
+                  setGameId(e.target.value);
+                  setConfirmation(null);
+                }}
+              >
+                <option value="">Select a game...</option>
+                {games.map((game) => (
+                  <option key={game.id} value={game.id}>
+                    {game.name}
+                    {game.hasConfig ? "" : " (not configured)"}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
           {selectedGame && !selectedGame.hasConfig && (
             <p className="error-text">
@@ -130,9 +137,17 @@ export default function PlayerSearchPage() {
               placeholder="builderman or 156"
               required
             />
+            <p className="hint" style={{ marginTop: 6 }}>
+              Type a Roblox username or paste a numeric UserId. We&apos;ll
+              confirm the exact player before showing any data.
+            </p>
           </div>
-          <button className="btn" type="submit" disabled={busy || !gameId}>
-            {busy ? "Resolving..." : "Search"}
+          <button
+            className="btn"
+            type="submit"
+            disabled={busy || !gameId || games === null}
+          >
+            {busy ? "Resolving..." : "Search player"}
           </button>
         </form>
         {error && (

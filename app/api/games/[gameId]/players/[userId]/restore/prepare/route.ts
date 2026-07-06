@@ -26,13 +26,15 @@ export async function POST(
       (body.versionId === undefined && body.undoOperationId === undefined) ||
       (body.versionId !== undefined && typeof body.versionId !== "string") ||
       (body.undoOperationId !== undefined &&
-        typeof body.undoOperationId !== "string")
+        typeof body.undoOperationId !== "string") ||
+      (body.fields !== undefined && !Array.isArray(body.fields))
     ) {
       throw new HttpError(400, "versionId or undoOperationId is required");
     }
     const prepared = await prepareRestore(auth, gameId, userId, {
       versionId: body.versionId,
       undoOperationId: body.undoOperationId,
+      fields: body.fields,
     });
     return NextResponse.json(prepared);
   } catch (error) {
